@@ -1,0 +1,4 @@
+module ElsewhereCore {
+    header "elsewhere_core.h"
+    export *
+}

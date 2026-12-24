@@ -1,0 +1,43 @@
+[package]
+name = "elsewhere-core"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "elsewhere_core"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+# Talks to the phone's own developer services over a loopback tunnel (MIT).
+idevice = { version = "0.1.68", default-features = false, features = [
+  "ring",
+  "remote_pairing",
+  "rsd",
+  "tunnel_tcp_stack",
+  "dvt",
+  "location_simulation",
+  "misagent",
+  "mobile_image_mounter",
+  "cryptexd",
+  "tss",
+  "tcp",
+] }
+# Signs in to Apple's developer portal to renew the provisioning profile (MIT).
+isideload = { version = "=0.6.4", default-features = false, features = [
+  "install",
+  "tokio-mt",
+  "fs-storage",
+] }
+plist = "1"
+rootcause = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
