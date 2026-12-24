@@ -12,7 +12,7 @@ struct CoreError: LocalizedError, Equatable {
     }
 }
 
-/// Swift side of `elsewhere_core.h`. Every call blocks, so all of them run on `queue`.
+/// Swift side of `elsewhere_core.h`. Every call blocks, so each runs on its own thread.
 enum Core {
     struct Empty: Decodable {}
 
@@ -78,8 +78,6 @@ enum Core {
         let profilePath: String
         let executablePath: String
     }
-
-    private static let queue = DispatchQueue(label: "app.elsewhere.core", attributes: .concurrent)
 
     static func openSession(pairing: URL, address: String, ports: [UInt16]) async throws -> Device {
         let list = "[" + ports.map(String.init).joined(separator: ",") + "]"
@@ -160,9 +158,13 @@ enum Core {
         _ body: @escaping () -> UnsafeMutablePointer<CChar>?
     ) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
-            queue.async {
+            // The stack of a dispatch queue thread is only 512 KB, too tight for the core.
+            let thread = Thread {
                 continuation.resume(with: Result { try decode(body()) })
             }
+            thread.stackSize = 4 << 20
+            thread.qualityOfService = .userInitiated
+            thread.start()
         }
     }
 
