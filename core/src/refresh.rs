@@ -5,12 +5,12 @@
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use idevice::IdeviceError;
 use isideload::{
-    anisette::remote_v3::RemoteV3AnisetteProvider,
+    anisette::remote_v3::{ANISETTE_STATE_KEY, RemoteV3AnisetteProvider},
     auth::apple_account::{AppleAccount, TwoFactorCallbackParams, TwoFactorCallbackResponse},
     dev::{
         app_ids::AppIdsApi,
@@ -18,7 +18,7 @@ use isideload::{
         device_type::dev_url,
         teams::{DeveloperTeam, TeamsApi},
     },
-    util::fs_storage::FsStorage,
+    util::{fs_storage::FsStorage, storage::SideloadingStorage},
 };
 use plist::Dictionary;
 use serde::Deserialize;
@@ -33,6 +33,10 @@ use crate::{
 
 /// Below this the portal is asked for a new profile instead of the current one.
 const FRESH: u64 = 6 * 24 * 60 * 60;
+
+/// Apple refuses about half of all new identities, so this many almost always suffice.
+const IDENTITY_TRIES: u32 = 6;
+const IDENTITY_PAUSE: Duration = Duration::from_secs(2);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -208,14 +212,10 @@ async fn sign_in(
 ) -> Result<DeveloperSession> {
     std::fs::create_dir_all(&request.state_directory)
         .map_err(|e| Error::new("internal", format!("Could not create a folder: {e}")))?;
-    let provider = RemoteV3AnisetteProvider::new(
-        &request.anisette_url,
-        Box::new(FsStorage::new(request.state_directory.clone())),
-        "0".to_string(),
-    )
-    .map_err(Error::portal)?;
+    let storage = || FsStorage::new(request.state_directory.clone());
 
     let emit = Arc::new(emit);
+    let stage = emit.clone();
     let ask = move |params: TwoFactorCallbackParams| {
         let emit = emit.clone();
         async move {
@@ -225,15 +225,75 @@ async fn sign_in(
             Ok(receiver.await.unwrap_or(TwoFactorCallbackResponse::Abort))
         }
     };
-    let mut account = AppleAccount::builder(request.apple_id.trim())
-        .anisette_provider(provider)
-        .login(&request.password, ask)
-        .await
-        .map_err(|e| Error::new("signin", Error::portal(e).message))?;
+    let mut attempt = 1;
+    let mut account = loop {
+        let provider = RemoteV3AnisetteProvider::new(
+            &request.anisette_url,
+            Box::new(storage()),
+            "0".to_string(),
+        )
+        .map_err(Error::portal)?;
+        let error = match AppleAccount::builder(request.apple_id.trim())
+            .anisette_provider(provider)
+            .login(&request.password, ask.clone())
+            .await
+        {
+            Ok(account) => break account,
+            Err(e) => Error::new("signin", Error::portal(e).message),
+        };
+        if !identity_refused(&error.message) {
+            return Err(error);
+        }
+        // The answer for one identity never changes, so do not keep it for the next refresh.
+        storage()
+            .delete(ANISETTE_STATE_KEY)
+            .map_err(Error::portal)?;
+        if attempt == IDENTITY_TRIES {
+            return Err(Error::new(
+                "signin",
+                "Apple refused this app's sign-in identity several times (-29004). \
+                 Your password is not the problem. Wait a few minutes and try again.",
+            ));
+        }
+        attempt += 1;
+        let text = format!("Signing in to Apple, try {attempt} of {IDENTITY_TRIES}");
+        stage(json!({ "type": "stage", "text": text }));
+        tokio::time::sleep(IDENTITY_PAUSE).await;
+    };
     DeveloperSession::from_account(&mut account)
         .await
         .map_err(|e| Error::new("signin", Error::portal(e).message))
 }
 
+/// Only the first request counts: it comes before the password and any code are checked,
+/// so trying again cannot lock the account.
+fn identity_refused(message: &str) -> bool {
+    message.contains("initial login request") && message.contains("-29004")
+}
+
 // Keeps the two libraries on one idevice version: a mismatch fails to compile here.
 const _: fn(IdeviceError) -> isideload::SideloadError = isideload::SideloadError::IdeviceError;
+
+#[cfg(test)]
+mod tests {
+    use super::identity_refused;
+    use crate::error::Error;
+    use isideload::SideloadError;
+    use rootcause::prelude::*;
+
+    fn message(code: i64, step: &'static str) -> String {
+        let report = report!(SideloadError::AuthWithMessage(code, "Refused.".into()))
+            .context(step)
+            .context("Failed to log in to Apple ID");
+        Error::portal(report.into()).message
+    }
+
+    #[test]
+    fn replaces_only_a_refused_identity() {
+        let first = "GrandSlam error during initial login request";
+        assert!(identity_refused(&message(-29004, first)));
+        assert!(!identity_refused(&message(-20101, first)));
+        let proof = "GrandSlam error during proof login request";
+        assert!(!identity_refused(&message(-29004, proof)));
+    }
+}
