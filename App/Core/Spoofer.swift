@@ -1,6 +1,7 @@
 import CoreLocation
 import Foundation
 import Observation
+import UIKit
 
 /// Owns the connection to the phone and the simulated location.
 @MainActor
@@ -113,9 +114,19 @@ final class Spoofer {
         }
     }
 
+    private func show(_ text: String, for request: Int) {
+        if request == self.request, isWorking { phase = .working(text) }
+    }
+
     private func loadImage(_ device: Core.Device, for request: Int) async throws {
-        if request == self.request { phase = .working("Loading developer services") }
-        let folder = try await DeveloperImage.prepare(kind: device.imageKind)
+        // The phone locking itself would pause the app halfway.
+        UIApplication.shared.isIdleTimerDisabled = true
+        defer { UIApplication.shared.isIdleTimerDisabled = false }
+        show("Downloading developer services", for: request)
+        let folder = try await DeveloperImage.prepare(kind: device.imageKind) { [weak self] part in
+            self?.show("Downloading developer services, \(Int(part * 100))%", for: request)
+        }
+        show("Loading developer services", for: request)
         do {
             try await Core.mountImage(at: folder)
         } catch {
@@ -123,6 +134,7 @@ final class Spoofer {
             await disconnect()
             throw error
         }
+        show("Setting the location", for: request)
         self.device = Core.Device(
             osVersion: device.osVersion, productType: device.productType,
             imageKind: device.imageKind, imageMounted: true

@@ -9,7 +9,7 @@ use std::{
 
 use idevice::{
     IdeviceError, ReadWrite, RsdService,
-    cryptexd::{Cryptex1Assets, install_ddi, installed_ddi},
+    cryptexd::{Cryptex1Assets, CryptexInstallRequest, CryptexdClient, installed_ddi},
     dvt::{location_simulation::LocationSimulationClient, remote_server::RemoteServerClient},
     lockdown::LockdownClient,
     misagent::MisagentClient,
@@ -34,7 +34,8 @@ pub const HOST_NAME: &str = "Elsewhere";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
-const MOUNT_TIMEOUT: Duration = Duration::from_secs(180);
+const SIGN_TIMEOUT: Duration = Duration::from_secs(30);
+const MOUNT_TIMEOUT: Duration = Duration::from_secs(120);
 /// iOS drops a simulated location that is not repeated from time to time.
 const RESEND_INTERVAL: Duration = Duration::from_secs(4);
 
@@ -272,12 +273,7 @@ pub async fn mount_image(directory: &str) -> Result<Value> {
             read("Image.dmg.root_hash")?,
             identity,
         );
-        limited(
-            step,
-            MOUNT_TIMEOUT,
-            install_ddi(adapter, handshake, &assets),
-        )
-        .await?;
+        install_cryptex(adapter, handshake, assets).await?;
     } else {
         let mut lockdown = limited(
             step,
@@ -315,6 +311,67 @@ pub async fn mount_image(directory: &str) -> Result<Value> {
         .await?;
     }
     Ok(json!({}))
+}
+
+/// The same steps as the library's `install_ddi`, but each one has its own limit and name,
+/// so a failure says where it stopped.
+async fn install_cryptex(
+    adapter: &mut AdapterHandle,
+    handshake: &mut RsdHandshake,
+    assets: Cryptex1Assets,
+) -> Result<()> {
+    type Client = CryptexdClient<Box<dyn ReadWrite>>;
+
+    let step = "Could not read this iPhone's chip details";
+    let client = limited(step, CALL_TIMEOUT, Client::connect_rsd(adapter, handshake)).await?;
+    let chip = limited(
+        step,
+        CALL_TIMEOUT,
+        client.read_personalization_identifiers(),
+    )
+    .await?;
+
+    let step = "Could not start loading the developer image";
+    let domain = assets.nonce_domain().map_err(|e| Error::device(step, e))?;
+    let client = limited(step, CALL_TIMEOUT, Client::connect_rsd(adapter, handshake)).await?;
+    let nonce = limited(step, CALL_TIMEOUT, client.cryptex_nonce(domain)).await?;
+
+    let step = "Apple did not sign the developer image";
+    let mut request = idevice::tss::TSSRequest::new();
+    request
+        .add_cryptex1_tags(&assets.build_identity, &chip, &nonce)
+        .map_err(|e| Error::device(step, e))?;
+    let response = limited(step, SIGN_TIMEOUT, request.send()).await?;
+    let ticket = response
+        .as_dictionary()
+        .and_then(|r| r.get("Cryptex1,Ticket").or_else(|| r.get("ApImg4Ticket")))
+        .and_then(|t| t.as_data())
+        .ok_or_else(|| Error::new("image", format!("{step}: the answer has no ticket.")))?
+        .to_vec();
+
+    let step = "Could not send the developer image";
+    let properties = assets
+        .cryptex1_properties()
+        .map_err(|e| Error::device(step, e))?;
+    let client = limited(step, CALL_TIMEOUT, Client::connect_rsd(adapter, handshake)).await?;
+    let install = client.install(CryptexInstallRequest::new(
+        assets.image,
+        assets.trustcache,
+        ticket,
+        assets.info,
+        assets.volumehash,
+        properties,
+    ));
+    limited(step, MOUNT_TIMEOUT, install).await?;
+
+    let step = "Could not check the developer image";
+    match limited(step, CALL_TIMEOUT, installed_ddi(adapter, handshake)).await? {
+        Some(_) => Ok(()),
+        None => Err(Error::new(
+            "image",
+            "The iPhone accepted the developer image but did not load it.",
+        )),
+    }
 }
 
 pub async fn set_location(latitude: f64, longitude: f64) -> Result<Value> {

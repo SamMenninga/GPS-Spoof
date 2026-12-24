@@ -36,6 +36,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
 
+# 0.1.68 sends a wrong value when installing the developer image, and a second handshake
+# makes iOS 27.2 close every service. Both are fixed here but not released yet.
+[patch.crates-io]
+idevice = { git = "https://github.com/jkcoxson/idevice", rev = "49e95846aede47a819177fcd51fcfbf92f1087a1" }
+
 [profile.release]
 opt-level = "s"
 lto = "thin"
