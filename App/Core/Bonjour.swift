@@ -19,8 +19,13 @@ final class PortFinder: NSObject {
         while finder.own == nil, Date.now < deadline {
             try? await Task.sleep(for: .milliseconds(100))
         }
+        // These delegates are not weak, and stopping still calls them after this returns.
+        finder.browser.delegate = nil
         finder.browser.stop()
-        finder.services.forEach { $0.stop() }
+        for service in finder.services {
+            service.delegate = nil
+            service.stop()
+        }
 
         var ports: [UInt16] = []
         for port in [finder.own, usualPort].compactMap({ $0 }) + finder.others.prefix(2)
